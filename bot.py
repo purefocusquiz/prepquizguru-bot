@@ -1,6 +1,9 @@
 
 import os
+import asyncio
 from contextlib import asynccontextmanager
+
+import httpx
 
 from fastapi import FastAPI, Request, HTTPException
 from telegram import (
@@ -17,9 +20,46 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET")
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL")
 
+ANALYTICS_API_URL = os.getenv(
+    "ANALYTICS_API_URL",
+    "https://prepquizguru-api.onrender.com"
+)
+ANALYTICS_INTERNAL_SECRET = os.getenv("ANALYTICS_INTERNAL_SECRET")
+
+
+async def track_bot_start(user):
+    if not user or not ANALYTICS_INTERNAL_SECRET:
+        return
+
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.post(
+                f"{ANALYTICS_API_URL.rstrip('/')}/internal/bot-start",
+                headers={
+                    "X-Analytics-Secret": ANALYTICS_INTERNAL_SECRET
+                },
+                json={
+                    "telegram_id": user.id,
+                    "username": user.username,
+                    "first_name": user.first_name,
+                },
+            )
+            response.raise_for_status()
+
+    except Exception as exc:
+        print(
+            "Bot-start analytics tracking failed:",
+            type(exc).__name__
+        )
+
 
 async def start(update: Update, context):
     context.user_data.clear()
+
+    # Record the Telegram user without delaying the welcome messages.
+    asyncio.create_task(
+        track_bot_start(update.effective_user)
+    )
 
     await update.message.reply_text(
         "Opening PrepQuizGuru...",
