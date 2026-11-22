@@ -1,6 +1,7 @@
 
 import os
 import asyncio
+import hmac
 from contextlib import asynccontextmanager
 
 import httpx
@@ -153,7 +154,10 @@ async def telegram_webhook(request: Request):
         "X-Telegram-Bot-Api-Secret-Token"
     )
 
-    if received_secret != expected_secret:
+    if not received_secret or not hmac.compare_digest(
+        received_secret,
+        expected_secret
+    ):
         raise HTTPException(status_code=403, detail="Invalid secret")
 
     try:
