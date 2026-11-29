@@ -14,7 +14,12 @@ from telegram import (
     WebAppInfo,
     ReplyKeyboardRemove,
 )
-from telegram.ext import Application, CommandHandler
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
+)
+
 
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -26,6 +31,239 @@ ANALYTICS_API_URL = os.getenv(
     "https://prepquizguru-api.onrender.com"
 )
 ANALYTICS_INTERNAL_SECRET = os.getenv("ANALYTICS_INTERNAL_SECRET")
+bot_application = None
+
+# --------------------------------------------------
+# INTERACTIVE DAILY QUIZ
+# --------------------------------------------------
+
+async def fetch_daily_quiz():
+    if not ANALYTICS_INTERNAL_SECRET:
+        print("Daily quiz failed: internal secret is missing.")
+        return None
+
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.get(
+                f"{ANALYTICS_API_URL.rstrip('/')}/internal/daily-quiz",
+                headers={
+                    "X-Analytics-Secret": ANALYTICS_INTERNAL_SECRET
+                }
+            )
+
+            response.raise_for_status()
+            return response.json()
+
+    except Exception as exc:
+        print(
+            "Daily quiz fetch failed:",
+            type(exc).__name__
+        )
+        return None
+
+
+async def send_daily_quiz(chat_id: int):
+    quiz = await fetch_daily_quiz()
+
+    if not quiz:
+        return False
+
+    quiz_date = quiz["quiz_date"]
+    question_id = quiz["question_id"]
+    category = quiz["category"]
+
+    question_text = (
+        f"🎯 PREPQUIZGURU DAILY CHALLENGE\n\n"
+        f"📚 {category}\n\n"
+        f"{quiz['question']}\n\n"
+    )
+
+    keyboard = []
+
+    options = quiz["options"]
+
+
+    for option in ("A", "B", "C", "D"):
+        option_text = options[option]
+
+
+        button_text = f"{option}. {option_text}"
+
+        # Telegram inline button text has a length limit.
+        if len(button_text) > 60:
+            button_text = button_text[:57] + "..."
+
+        keyboard.append(
+            InlineKeyboardButton(
+                button_text,
+                callback_data=(
+                    f"dq|{quiz_date}|{question_id}|{option}"
+                )
+            )
+        )
+
+
+    reply_markup = InlineKeyboardMarkup([
+        keyboard[:2],
+        keyboard[2:]
+    ])
+
+    try:
+
+        await bot_application.bot.send_message(
+            chat_id=chat_id,
+            text=question_text,
+            reply_markup=reply_markup
+        )
+
+        return True
+
+    except Exception as exc:
+        print(
+            "Daily quiz delivery failed:",
+            type(exc).__name__
+        )
+        return False
+
+
+# --------------------------------------------------
+# HANDLE DAILY QUIZ ANSWERS
+# --------------------------------------------------
+
+async def handle_daily_quiz_answer(
+    update: Update,
+    context
+):
+    query = update.callback_query
+
+    if not query:
+        return
+
+
+    try:
+        parts = query.data.split("|")
+
+        if len(parts) != 4 or parts[0] != "dq":
+            await query.answer(
+                "Invalid quiz button.",
+                show_alert=True
+            )
+            return
+
+        _, quiz_date, question_id_text, selected_option = parts
+
+        question_id = int(question_id_text)
+        
+        if question_id <= 0:
+            raise ValueError("Invalid question ID")
+        
+        if selected_option not in ("A", "B", "C", "D"):
+            raise ValueError("Invalid option")
+        await query.answer()
+        
+    except (ValueError, AttributeError):
+        await query.answer(
+            "Invalid quiz selection.",
+            show_alert=True
+        )
+        return
+
+    if not ANALYTICS_INTERNAL_SECRET:
+        await query.message.reply_text(
+            "Unable to submit your answer right now. Please try again later."
+        )
+        return
+
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(
+                f"{ANALYTICS_API_URL.rstrip('/')}/internal/daily-quiz/answer",
+                headers={
+                    "X-Analytics-Secret": ANALYTICS_INTERNAL_SECRET
+                },
+                json={
+                    "telegram_id": query.from_user.id,
+                    "quiz_date": quiz_date,
+                    "question_id": question_id,
+                    "selected_option": selected_option,
+                }
+            )
+
+            response.raise_for_status()
+            result = response.json()
+
+    except httpx.HTTPStatusError as exc:
+        print(
+            "Daily quiz answer rejected:",
+            exc.response.status_code
+        )
+
+        await query.message.reply_text(
+            "Unable to record your answer. Please try again later."
+        )
+        return
+
+    except Exception as exc:
+        print(
+            "Daily quiz answer submission failed:",
+            type(exc).__name__
+        )
+
+        await query.message.reply_text(
+            "Something went wrong while submitting your answer."
+        )
+        return
+
+    correct_option = result["correct_option"]
+    saved_option = result["selected_option"]
+    is_correct = result["is_correct"]
+
+    if result["already_answered"]:
+        heading = (
+            "ℹ️ You have already answered this challenge.\n"
+            f"Your recorded answer: {saved_option}"
+        )
+    elif is_correct:
+        heading = "🎉 Correct answer!"
+    else:
+        heading = "❌ Incorrect answer!"
+
+    explanation = result.get("explanation") or ""
+    explanation_ta = result.get("explanation_ta") or ""
+
+    result_text = (
+        f"{heading}\n\n"
+        f"Your answer: {saved_option}\n"
+        f"Correct answer: {correct_option}\n\n"
+        f"📖 Explanation:\n{explanation}"
+    )
+
+    if explanation_ta:
+        result_text += f"\n\n📖 விளக்கம்:\n{explanation_ta}"
+
+    keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "🚀 Open PrepQuizGuru",
+                web_app=WebAppInfo(
+                    url="https://purefocusquiz.github.io/prepquizguru-web/"
+                )
+            )
+        ]
+    ])
+
+    try:
+        await query.edit_message_text(
+            text=result_text,
+            reply_markup=keyboard
+        )
+
+    except Exception as exc:
+        print(
+            "Daily quiz result display failed:",
+            type(exc).__name__
+        )
+
 
 
 async def track_bot_start(user):
@@ -80,8 +318,8 @@ async def start(update: Update, context):
 
     await update.message.reply_text(
         "🎯 Welcome to PrepQuizGuru!\n\n"
-        "Practice General English, Aptitude, Reasoning "
-        "and General Studies.\n\n"
+        "Practice General Tamil, General English, Aptitude, "
+        "Reasoning and General Studies.\n\n"
         "Select the button below to start practising.",
         reply_markup=keyboard
     )
@@ -107,9 +345,17 @@ async def lifespan(api: FastAPI):
         .pool_timeout(30)
         .build()
     )
-
+    global bot_application
+    bot_application = telegram_app
+    
     telegram_app.add_handler(CommandHandler("start", start))
-
+    
+    telegram_app.add_handler(
+        CallbackQueryHandler(
+            handle_daily_quiz_answer,
+            pattern=r"^dq\|"
+        )
+    )
     await telegram_app.initialize()
     await telegram_app.start()
 
