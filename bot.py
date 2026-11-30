@@ -700,6 +700,17 @@ async def trigger_daily_quiz_scheduler(request: Request):
         )
 
     try:
+        recovered_count = await recover_stuck_daily_quiz_deliveries()
+
+        if recovered_count is None:
+            raise RuntimeError(
+                "Could not recover stuck notification deliveries."
+            )
+
+        print(
+            f"Recovered {recovered_count} stuck deliveries."
+        )
+
         await run_daily_quiz_delivery()
 
         return {
