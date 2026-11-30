@@ -173,14 +173,16 @@ async def recover_stuck_daily_quiz_deliveries():
 # DAILY QUIZ DELIVERY WORKER
 # --------------------------------------------------
 
+
 async def run_daily_quiz_delivery():
     print("Starting daily quiz delivery...")
 
     quiz = await fetch_daily_quiz()
 
     if not quiz:
-        print("Daily quiz delivery stopped: question unavailable.")
-        return
+        raise RuntimeError(
+            "Daily quiz unavailable. Delivery cannot continue."
+        )
 
     delivery_key = f"daily_quiz:{quiz['quiz_date']}"
 
@@ -190,19 +192,35 @@ async def run_daily_quiz_delivery():
     while True:
         batch = await claim_daily_quiz_deliveries(batch_size=50)
 
-        if not batch:
-            print("Unable to claim daily quiz deliveries.")
-            break
+        # None means the API request failed.
+        if batch is None:
+            raise RuntimeError(
+                "Could not claim notification deliveries from API."
+            )
 
-        telegram_ids = batch.get("telegram_ids", [])
+        if not isinstance(batch, dict):
+            raise RuntimeError(
+                "Invalid delivery batch response from API."
+            )
 
+        telegram_ids = batch.get("telegram_ids")
+
+        if not isinstance(telegram_ids, list):
+            raise RuntimeError(
+                "Invalid telegram_ids in delivery batch."
+            )
+
+        # An empty list means there are no more eligible users.
         if not telegram_ids:
             break
 
-        print(f"Processing batch of {len(telegram_ids)} recipients.")
+        print(
+            f"Processing batch of {len(telegram_ids)} recipients."
+        )
 
         for telegram_id in telegram_ids:
             sent = False
+
             try:
                 sent = await send_daily_quiz(
                     chat_id=telegram_id,
@@ -230,9 +248,9 @@ async def run_daily_quiz_delivery():
                     type(exc).__name__
                 )
 
-                # If sending itself failed, record the failure.
+                # If Telegram sending failed, record the failure.
                 # If sending succeeded but status reporting failed,
-                # leave the record for stuck-delivery recovery.
+                # leave it for stuck-delivery recovery.
                 if not sent:
                     try:
                         await mark_daily_quiz_delivery_failed(
@@ -241,9 +259,11 @@ async def run_daily_quiz_delivery():
                             type(exc).__name__
                         )
                         total_failed += 1
+
                     except Exception:
                         print(
-                            f"Could not update failed delivery for user {telegram_id}."
+                            f"Could not update failed delivery "
+                            f"for user {telegram_id}."
                         )
 
             await asyncio.sleep(0.05)
@@ -252,6 +272,13 @@ async def run_daily_quiz_delivery():
         f"Daily quiz delivery finished. "
         f"Sent: {total_sent}, Failed: {total_failed}"
     )
+
+    return {
+        "status": "completed",
+        "sent": total_sent,
+        "failed": total_failed
+    }
+
 
 # --------------------------------------------------
 # DAILY QUIZ DELIVERY WITH RETRIES
