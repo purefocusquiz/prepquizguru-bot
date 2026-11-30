@@ -4,6 +4,9 @@ import asyncio
 import hmac
 from contextlib import asynccontextmanager
 
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
 import httpx
 
 from fastapi import FastAPI, Request, HTTPException
@@ -31,6 +34,7 @@ ANALYTICS_API_URL = os.getenv(
     "https://prepquizguru-api.onrender.com"
 )
 ANALYTICS_INTERNAL_SECRET = os.getenv("ANALYTICS_INTERNAL_SECRET")
+SCHEDULER_SECRET = os.getenv("SCHEDULER_SECRET", "").strip()
 bot_application = None
 
 # --------------------------------------------------
@@ -62,9 +66,271 @@ async def fetch_daily_quiz():
         return None
 
 
-async def send_daily_quiz(chat_id: int):
+async def claim_daily_quiz_deliveries(batch_size: int = 50):
+    if not ANALYTICS_INTERNAL_SECRET:
+        print("Delivery claim failed: internal secret is missing.")
+        return None
+
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(
+                f"{ANALYTICS_API_URL.rstrip('/')}/internal/daily-quiz/deliveries/claim",
+                headers={
+                    "X-Analytics-Secret": ANALYTICS_INTERNAL_SECRET
+                },
+                params={
+                    "batch_size": batch_size
+                }
+            )
+
+            response.raise_for_status()
+            return response.json()
+
+    except Exception as exc:
+        print(
+            "Daily quiz delivery claim failed:",
+            type(exc).__name__
+        )
+        return None
+
+
+async def mark_daily_quiz_delivery_sent(
+    delivery_key: str,
+    telegram_id: int
+):
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.post(
+            f"{ANALYTICS_API_URL.rstrip('/')}/internal/notification-deliveries/{delivery_key}/{telegram_id}/sent",
+            headers={
+                "X-Analytics-Secret": ANALYTICS_INTERNAL_SECRET
+            }
+        )
+        response.raise_for_status()
+        return response.json()
+
+
+async def mark_daily_quiz_delivery_failed(
+    delivery_key: str,
+    telegram_id: int,
+    error_message: str
+):
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.post(
+            f"{ANALYTICS_API_URL.rstrip('/')}/internal/notification-deliveries/{delivery_key}/{telegram_id}/failed",
+            headers={
+                "X-Analytics-Secret": ANALYTICS_INTERNAL_SECRET
+            },
+            params={
+                "error_message": error_message[:500]
+            }
+        )
+        response.raise_for_status()
+        return response.json()
+
+# --------------------------------------------------
+# RECOVER STUCK NOTIFICATION DELIVERIES
+# --------------------------------------------------
+
+async def recover_stuck_daily_quiz_deliveries():
+    url = (
+        f"{ANALYTICS_API_URL}/internal/"
+        "notification-deliveries/recover"
+    )
+
+    headers = {
+        "X-Analytics-Secret": ANALYTICS_INTERNAL_SECRET
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.post(
+                url,
+                headers=headers
+            )
+
+            response.raise_for_status()
+
+            result = response.json()
+
+            recovered_count = result.get("recovered_count", 0)
+
+            print(
+                f"Recovered {recovered_count} stuck notification deliveries."
+            )
+
+            return recovered_count
+
+    except Exception as exc:
+        print(
+            "Notification recovery failed:",
+            type(exc).__name__
+        )
+
+        return None
+
+
+# --------------------------------------------------
+# DAILY QUIZ DELIVERY WORKER
+# --------------------------------------------------
+
+async def run_daily_quiz_delivery():
+    print("Starting daily quiz delivery...")
+
     quiz = await fetch_daily_quiz()
 
+    if not quiz:
+        print("Daily quiz delivery stopped: question unavailable.")
+        return
+
+    delivery_key = f"daily_quiz:{quiz['quiz_date']}"
+
+    total_sent = 0
+    total_failed = 0
+
+    while True:
+        batch = await claim_daily_quiz_deliveries(batch_size=50)
+
+        if not batch:
+            print("Unable to claim daily quiz deliveries.")
+            break
+
+        telegram_ids = batch.get("telegram_ids", [])
+
+        if not telegram_ids:
+            break
+
+        print(f"Processing batch of {len(telegram_ids)} recipients.")
+
+        for telegram_id in telegram_ids:
+            sent = False
+            try:
+                sent = await send_daily_quiz(
+                    chat_id=telegram_id,
+                    quiz=quiz
+                )
+
+                if sent:
+                    await mark_daily_quiz_delivery_sent(
+                        delivery_key,
+                        telegram_id
+                    )
+                    total_sent += 1
+
+                else:
+                    await mark_daily_quiz_delivery_failed(
+                        delivery_key,
+                        telegram_id,
+                        "Telegram message sending failed"
+                    )
+                    total_failed += 1
+
+            except Exception as exc:
+                print(
+                    f"Delivery processing failed for user {telegram_id}:",
+                    type(exc).__name__
+                )
+
+                # If sending itself failed, record the failure.
+                # If sending succeeded but status reporting failed,
+                # leave the record for stuck-delivery recovery.
+                if not sent:
+                    try:
+                        await mark_daily_quiz_delivery_failed(
+                            delivery_key,
+                            telegram_id,
+                            type(exc).__name__
+                        )
+                        total_failed += 1
+                    except Exception:
+                        print(
+                            f"Could not update failed delivery for user {telegram_id}."
+                        )
+
+            await asyncio.sleep(0.05)
+
+    print(
+        f"Daily quiz delivery finished. "
+        f"Sent: {total_sent}, Failed: {total_failed}"
+    )
+
+# --------------------------------------------------
+# DAILY QUIZ DELIVERY WITH RETRIES
+# --------------------------------------------------
+
+async def run_daily_quiz_delivery_with_retries():
+    print("Starting daily quiz delivery cycle.")
+
+    # First delivery pass
+    await recover_stuck_daily_quiz_deliveries()
+    await run_daily_quiz_delivery()
+
+    # Second pass: wait at least 5 minutes
+    print("Waiting 5 minutes before the second delivery pass.")
+    await asyncio.sleep(5 * 60)
+
+    await recover_stuck_daily_quiz_deliveries()
+    await run_daily_quiz_delivery()
+
+    # Third pass: wait at least 30 minutes
+    print("Waiting 30 minutes before the final delivery pass.")
+    await asyncio.sleep(30 * 60)
+
+    await recover_stuck_daily_quiz_deliveries()
+    await run_daily_quiz_delivery()
+
+    print("Daily quiz delivery cycle completed.")
+
+# --------------------------------------------------
+# TUESDAY / THURSDAY / SATURDAY QUIZ SCHEDULER
+# --------------------------------------------------
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+async def scheduled_daily_quiz_loop():
+    while True:
+        now = datetime.now(IST)
+
+        next_run = now.replace(
+            hour=19,
+            minute=0,
+            second=0,
+            microsecond=0
+        )
+
+        # Tuesday = 1, Thursday = 3, Saturday = 5
+        while (
+            next_run.weekday() not in (1, 3, 5)
+            or next_run <= now
+        ):
+            next_run += timedelta(days=1)
+            next_run = next_run.replace(
+                hour=19,
+                minute=0,
+                second=0,
+                microsecond=0
+            )
+
+        wait_seconds = (next_run - now).total_seconds()
+
+        print(
+            f"Next quiz notification scheduled for "
+            f"{next_run.strftime('%A, %d %B %Y at %I:%M %p IST')}."
+        )
+
+        await asyncio.sleep(wait_seconds)
+
+        try:
+            await run_daily_quiz_delivery_with_retries()
+
+        except Exception as exc:
+            print(
+                "Scheduled quiz delivery failed:",
+                type(exc).__name__
+            )
+
+
+async def send_daily_quiz(chat_id: int, quiz: dict):
     if not quiz:
         return False
 
@@ -382,6 +648,48 @@ async def lifespan(api: FastAPI):
 
 api = FastAPI(lifespan=lifespan)
 
+# --------------------------------------------------
+# SECURE EXTERNAL DAILY QUIZ SCHEDULER
+# --------------------------------------------------
+
+@api.post("/internal/scheduler/daily-quiz")
+async def trigger_daily_quiz_scheduler(request: Request):
+
+    if not SCHEDULER_SECRET:
+        raise HTTPException(
+            status_code=503,
+            detail="Scheduler secret is not configured."
+        )
+
+    received_secret = request.headers.get("X-Scheduler-Secret", "")
+
+    if not hmac.compare_digest(
+        received_secret,
+        SCHEDULER_SECRET
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Invalid scheduler authentication."
+        )
+
+    try:
+        await run_daily_quiz_delivery()
+
+        return {
+            "status": "ok",
+            "message": "Daily quiz delivery pass completed."
+        }
+
+    except Exception as exc:
+        print(
+            "External scheduler delivery failed:",
+            type(exc).__name__
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="Daily quiz delivery failed."
+        )
 
 @api.get("/")
 async def home():
