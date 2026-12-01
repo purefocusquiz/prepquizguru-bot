@@ -131,9 +131,10 @@ async def mark_daily_quiz_delivery_failed(
 # RECOVER STUCK NOTIFICATION DELIVERIES
 # --------------------------------------------------
 
+
 async def recover_stuck_daily_quiz_deliveries():
     url = (
-        f"{ANALYTICS_API_URL}/internal/"
+        f"{ANALYTICS_API_URL.rstrip('/')}/internal/"
         "notification-deliveries/recover"
     )
 
@@ -145,7 +146,8 @@ async def recover_stuck_daily_quiz_deliveries():
         async with httpx.AsyncClient(timeout=15) as client:
             response = await client.post(
                 url,
-                headers=headers
+                headers=headers,
+                params={"notification_type": "daily_quiz"}
             )
 
             response.raise_for_status()
@@ -155,14 +157,14 @@ async def recover_stuck_daily_quiz_deliveries():
             recovered_count = result.get("recovered_count", 0)
 
             print(
-                f"Recovered {recovered_count} stuck notification deliveries."
+                f"Recovered {recovered_count} stuck daily quiz deliveries."
             )
 
             return recovered_count
 
     except Exception as exc:
         print(
-            "Notification recovery failed:",
+            "Daily quiz recovery failed:",
             type(exc).__name__
         )
 
@@ -184,8 +186,8 @@ async def run_daily_quiz_delivery():
             "Daily quiz unavailable. Delivery cannot continue."
         )
 
-    delivery_key = f"daily_quiz:{quiz['quiz_date']}"
-
+    delivery_key = None
+    
     total_sent = 0
     total_failed = 0
 
@@ -202,7 +204,21 @@ async def run_daily_quiz_delivery():
             raise RuntimeError(
                 "Invalid delivery batch response from API."
             )
-
+        
+        batch_delivery_key = batch.get("delivery_key")
+        
+        if not isinstance(batch_delivery_key, str) or not batch_delivery_key:
+            raise RuntimeError(
+                "Invalid delivery_key in delivery batch."
+            )
+        
+        if delivery_key is None:
+            delivery_key = batch_delivery_key
+        elif delivery_key != batch_delivery_key:
+            raise RuntimeError(
+                "Delivery key changed between batches."
+            )
+        
         telegram_ids = batch.get("telegram_ids")
 
         if not isinstance(telegram_ids, list):
@@ -278,83 +294,6 @@ async def run_daily_quiz_delivery():
         "sent": total_sent,
         "failed": total_failed
     }
-
-
-# --------------------------------------------------
-# DAILY QUIZ DELIVERY WITH RETRIES
-# --------------------------------------------------
-
-async def run_daily_quiz_delivery_with_retries():
-    print("Starting daily quiz delivery cycle.")
-
-    # First delivery pass
-    await recover_stuck_daily_quiz_deliveries()
-    await run_daily_quiz_delivery()
-
-    # Second pass: wait at least 5 minutes
-    print("Waiting 5 minutes before the second delivery pass.")
-    await asyncio.sleep(5 * 60)
-
-    await recover_stuck_daily_quiz_deliveries()
-    await run_daily_quiz_delivery()
-
-    # Third pass: wait at least 30 minutes
-    print("Waiting 30 minutes before the final delivery pass.")
-    await asyncio.sleep(30 * 60)
-
-    await recover_stuck_daily_quiz_deliveries()
-    await run_daily_quiz_delivery()
-
-    print("Daily quiz delivery cycle completed.")
-
-# --------------------------------------------------
-# TUESDAY / THURSDAY / SATURDAY QUIZ SCHEDULER
-# --------------------------------------------------
-
-IST = ZoneInfo("Asia/Kolkata")
-
-
-async def scheduled_daily_quiz_loop():
-    while True:
-        now = datetime.now(IST)
-
-        next_run = now.replace(
-            hour=19,
-            minute=0,
-            second=0,
-            microsecond=0
-        )
-
-        # Tuesday = 1, Thursday = 3, Saturday = 5
-        while (
-            next_run.weekday() not in (1, 3, 5)
-            or next_run <= now
-        ):
-            next_run += timedelta(days=1)
-            next_run = next_run.replace(
-                hour=19,
-                minute=0,
-                second=0,
-                microsecond=0
-            )
-
-        wait_seconds = (next_run - now).total_seconds()
-
-        print(
-            f"Next quiz notification scheduled for "
-            f"{next_run.strftime('%A, %d %B %Y at %I:%M %p IST')}."
-        )
-
-        await asyncio.sleep(wait_seconds)
-
-        try:
-            await run_daily_quiz_delivery_with_retries()
-
-        except Exception as exc:
-            print(
-                "Scheduled quiz delivery failed:",
-                type(exc).__name__
-            )
 
 
 async def send_daily_quiz(chat_id: int, quiz: dict):
