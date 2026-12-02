@@ -549,6 +549,243 @@ async def track_bot_start(user):
         )
 
 
+# --------------------------------------------------
+# NOTIFICATION SETTINGS
+# --------------------------------------------------
+
+async def fetch_notification_preferences(telegram_id: int):
+    if not ANALYTICS_INTERNAL_SECRET:
+        raise RuntimeError("Internal analytics secret is missing.")
+
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.get(
+            (
+                f"{ANALYTICS_API_URL.rstrip('/')}/internal/"
+                f"notification-preferences/{telegram_id}"
+            ),
+            headers={
+                "X-Analytics-Secret": ANALYTICS_INTERNAL_SECRET
+            }
+        )
+
+        response.raise_for_status()
+        result = response.json()
+
+    if (
+        not isinstance(result.get("daily_quiz_enabled"), bool)
+        or not isinstance(result.get("reminders_enabled"), bool)
+    ):
+        raise RuntimeError("Invalid notification preferences response.")
+
+    return result
+
+
+async def save_notification_preference(
+    telegram_id: int,
+    preference: str,
+    enabled: bool
+):
+    if not ANALYTICS_INTERNAL_SECRET:
+        raise RuntimeError("Internal analytics secret is missing.")
+        
+    allowed_preferences = {
+        "daily_quiz_enabled",
+        "reminders_enabled",
+    }
+
+    if preference not in allowed_preferences:
+        raise ValueError("Invalid notification preference.")
+
+    if not isinstance(enabled, bool):
+        raise ValueError("Invalid preference value.")
+
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.put(
+            (
+                f"{ANALYTICS_API_URL.rstrip('/')}/internal/"
+                "notification-preferences"
+            ),
+            headers={
+                "X-Analytics-Secret": ANALYTICS_INTERNAL_SECRET
+            },
+            json={
+                "telegram_id": telegram_id,
+                preference: enabled,
+            }
+        )
+
+        response.raise_for_status()
+        result = response.json()
+
+    return result
+
+
+def build_settings_keyboard(preferences: dict):
+    daily_status = (
+        "ON" if preferences["daily_quiz_enabled"] else "OFF"
+    )
+
+    reminder_status = (
+        "ON" if preferences["reminders_enabled"] else "OFF"
+    )
+
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                f"Daily Quiz: {daily_status}",
+                callback_data="settings|daily_quiz_enabled"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                f"Inactivity Reminders: {reminder_status}",
+                callback_data="settings|reminders_enabled"
+            )
+        ]
+    ])
+
+
+def build_settings_text(preferences: dict):
+    daily_status = (
+        "ON" if preferences["daily_quiz_enabled"] else "OFF"
+    )
+
+    reminder_status = (
+        "ON" if preferences["reminders_enabled"] else "OFF"
+    )
+
+    return (
+        "⚙️ NOTIFICATION SETTINGS\n\n"
+        f"🎯 Daily Quiz: {daily_status}\n"
+        f"🔔 Inactivity Reminders: {reminder_status}\n\n"
+        "Tap a setting below to switch it ON or OFF."
+    )
+
+
+async def settings(update: Update, context):
+    if update.effective_chat.type != "private":
+        await update.effective_message.reply_text(
+            "Please manage notification settings in a private chat."
+        )
+        return
+
+    telegram_id = update.effective_user.id
+
+    try:
+        preferences = await fetch_notification_preferences(
+            telegram_id
+        )
+
+        await update.effective_message.reply_text(
+            build_settings_text(preferences),
+            reply_markup=build_settings_keyboard(preferences)
+        )
+
+    except httpx.HTTPStatusError as exc:
+        status_code = exc.response.status_code
+
+        print(
+            "Settings retrieval failed:",
+            f"status={status_code}"
+        )
+
+        if status_code == 404:
+            message = (
+                "I couldn't find your notification settings. "
+                "Please send /start first and try /settings again."
+            )
+        else:
+            message = (
+                "Unable to load your settings right now. "
+                "Please try again later."
+            )
+
+        await update.effective_message.reply_text(message)
+
+    except Exception as exc:
+        print(
+            "Settings retrieval failed:",
+            type(exc).__name__
+        )
+
+        await update.effective_message.reply_text(
+            "Unable to load your settings right now. "
+            "Please try again later."
+        )
+
+
+async def handle_settings_callback(
+    update: Update,
+    context
+):
+    query = update.callback_query
+
+    if (
+        not query.message
+        or query.message.chat.type != "private"
+    ):
+        await query.answer(
+            "Please manage settings in a private chat.",
+            show_alert=True
+        )
+        return
+
+    parts = (query.data or "").split("|")
+
+    if len(parts) != 2:
+        await query.answer(
+            "Invalid settings request.",
+            show_alert=True
+        )
+        return
+
+    preference = parts[1]
+
+    if preference not in {
+        "daily_quiz_enabled",
+        "reminders_enabled",
+    }:
+        await query.answer(
+            "Invalid setting.",
+            show_alert=True
+        )
+        return
+
+    telegram_id = query.from_user.id
+
+    try:
+        current = await fetch_notification_preferences(
+            telegram_id
+        )
+
+        new_value = not current[preference]
+
+        updated = await save_notification_preference(
+            telegram_id,
+            preference,
+            new_value
+        )
+
+        await query.edit_message_text(
+            build_settings_text(updated),
+            reply_markup=build_settings_keyboard(updated)
+        )
+
+        await query.answer("Setting updated.")
+
+    except Exception as exc:
+        print(
+            "Settings update failed:",
+            type(exc).__name__
+        )
+
+        await query.answer(
+            "Unable to update this setting. Please try again.",
+            show_alert=True
+        )
+
+
+
 async def start(update: Update, context):
     context.user_data.clear()
 
@@ -606,6 +843,14 @@ async def lifespan(api: FastAPI):
     bot_application = telegram_app
     
     telegram_app.add_handler(CommandHandler("start", start))
+    telegram_app.add_handler(CommandHandler("settings", settings))
+    
+    telegram_app.add_handler(
+        CallbackQueryHandler(
+            handle_settings_callback,
+            pattern=r"^settings\|"
+        )
+    )
     
     telegram_app.add_handler(
         CallbackQueryHandler(
