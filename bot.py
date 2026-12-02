@@ -130,6 +130,7 @@ async def mark_daily_quiz_delivery_failed(
 # --------------------------------------------------
 
 
+
 async def recover_stuck_daily_quiz_deliveries():
     url = (
         f"{ANALYTICS_API_URL.rstrip('/')}/internal/"
@@ -159,6 +160,32 @@ async def recover_stuck_daily_quiz_deliveries():
             )
 
             return recovered_count
+
+    except httpx.HTTPStatusError as exc:
+        print(
+            "Daily quiz recovery failed:",
+            "HTTPStatusError",
+            f"status={exc.response.status_code}",
+            f"response={exc.response.text[:300]}"
+        )
+
+        return None
+
+    except httpx.TimeoutException as exc:
+        print(
+            "Daily quiz recovery failed:",
+            type(exc).__name__
+        )
+
+        return None
+
+    except httpx.RequestError as exc:
+        print(
+            "Daily quiz recovery failed:",
+            type(exc).__name__
+        )
+
+        return None
 
     except Exception as exc:
         print(
