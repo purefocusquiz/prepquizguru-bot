@@ -858,7 +858,17 @@ async def lifespan(api: FastAPI):
             pattern=r"^dq\|"
         )
     )
+
+    # Initialize Telegram application
     await telegram_app.initialize()
+
+    # Set the Telegram command menu
+    await telegram_app.bot.set_my_commands([
+        ("start", "Open PrepQuizGuru"),
+        ("settings", "Manage notification settings"),
+    ])
+
+    # Start Telegram application
     await telegram_app.start()
 
     webhook_url = (
