@@ -6,7 +6,13 @@ from contextlib import asynccontextmanager
 
 
 import httpx
-
+from telegram.error import (
+    BadRequest,
+    Forbidden,
+    ChatMigrated,
+    InvalidToken,
+    RetryAfter,
+)
 from fastapi import FastAPI, Request, HTTPException
 from telegram import (
     Update,
@@ -550,6 +556,343 @@ async def track_bot_start(user):
 
 
 # --------------------------------------------------
+# INACTIVITY REMINDER DELIVERY
+# --------------------------------------------------
+
+async def recover_stuck_reminder_deliveries():
+    if not ANALYTICS_INTERNAL_SECRET:
+        raise RuntimeError("Internal analytics secret is missing.")
+
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(
+                (
+                    f"{ANALYTICS_API_URL.rstrip('/')}/internal/"
+                    "notification-deliveries/recover"
+                ),
+                headers={
+                    "X-Analytics-Secret": ANALYTICS_INTERNAL_SECRET
+                },
+                params={
+                    "notification_type": "reminder"
+                }
+            )
+
+            response.raise_for_status()
+            result = response.json()
+
+            recovered_count = result.get("recovered_count", 0)
+
+            print(
+                f"Recovered {recovered_count} stuck reminder deliveries."
+            )
+
+            return recovered_count
+
+    except Exception as exc:
+        print(
+            "Reminder recovery failed:",
+            type(exc).__name__
+        )
+        raise
+
+
+async def claim_inactivity_reminder_deliveries():
+    if not ANALYTICS_INTERNAL_SECRET:
+        raise RuntimeError("Internal analytics secret is missing.")
+
+    async with httpx.AsyncClient(timeout=30) as client:
+        response = await client.post(
+            (
+                f"{ANALYTICS_API_URL.rstrip('/')}/internal/"
+                "reminders/deliveries/claim"
+            ),
+            headers={
+                "X-Analytics-Secret": ANALYTICS_INTERNAL_SECRET
+            }
+        )
+
+        response.raise_for_status()
+        result = response.json()
+
+    if not isinstance(result, dict):
+        raise RuntimeError("Invalid reminder claim response.")
+
+    deliveries = result.get("deliveries")
+
+    if not isinstance(deliveries, list):
+        raise RuntimeError("Invalid reminder deliveries list.")
+
+    return deliveries
+
+
+async def authorize_inactivity_reminder_delivery(
+    delivery_key: str,
+    telegram_id: int
+):
+    if not ANALYTICS_INTERNAL_SECRET:
+        raise RuntimeError("Internal analytics secret is missing.")
+
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.post(
+            (
+                f"{ANALYTICS_API_URL.rstrip('/')}/internal/"
+                "reminders/deliveries/authorize"
+            ),
+            headers={
+                "X-Analytics-Secret": ANALYTICS_INTERNAL_SECRET
+            },
+            json={
+                "delivery_key": delivery_key,
+                "telegram_id": telegram_id
+            }
+        )
+
+        response.raise_for_status()
+        result = response.json()
+
+    if not isinstance(result, dict):
+        raise RuntimeError("Invalid reminder authorization response.")
+
+    if not isinstance(result.get("authorized"), bool):
+        raise RuntimeError("Missing authorization result.")
+
+    return result
+
+
+async def mark_reminder_delivery_sent(
+    delivery_key: str,
+    telegram_id: int
+):
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.post(
+            (
+                f"{ANALYTICS_API_URL.rstrip('/')}/internal/"
+                f"notification-deliveries/{delivery_key}/"
+                f"{telegram_id}/sent"
+            ),
+            headers={
+                "X-Analytics-Secret": ANALYTICS_INTERNAL_SECRET
+            }
+        )
+
+        response.raise_for_status()
+        return response.json()
+
+
+async def mark_reminder_delivery_failed(
+    delivery_key: str,
+    telegram_id: int,
+    error_message: str
+):
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.post(
+            (
+                f"{ANALYTICS_API_URL.rstrip('/')}/internal/"
+                f"notification-deliveries/{delivery_key}/"
+                f"{telegram_id}/failed"
+            ),
+            headers={
+                "X-Analytics-Secret": ANALYTICS_INTERNAL_SECRET
+            },
+            params={
+                "error_message": error_message[:500]
+            }
+        )
+
+        response.raise_for_status()
+        return response.json()
+
+
+async def mark_reminder_delivery_uncertain(
+    delivery_key: str,
+    telegram_id: int,
+    error_message: str
+):
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.post(
+            (
+                f"{ANALYTICS_API_URL.rstrip('/')}/internal/"
+                f"notification-deliveries/{delivery_key}/"
+                f"{telegram_id}/uncertain"
+            ),
+            headers={
+                "X-Analytics-Secret": ANALYTICS_INTERNAL_SECRET
+            },
+            params={
+                "error_message": error_message[:500]
+            }
+        )
+
+        response.raise_for_status()
+        return response.json()
+
+
+async def send_inactivity_reminder(telegram_id: int):
+    if not bot_application:
+        raise RuntimeError("Telegram bot application is not ready.")
+
+    await bot_application.bot.send_message(
+        chat_id=telegram_id,
+        text=(
+            "👋 It's been a while since your last visit to PrepQuizGuru!\n\n"
+            "📚 Your competitive exam preparation doesn't have to stop.\n\n"
+            "Take a few minutes today to practise General Tamil, "
+            "General English, Aptitude, Reasoning or General Studies.\n\n"
+            "🚀 Open PrepQuizGuru and continue your preparation."
+        ),
+        reply_markup=InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    "🚀 Resume Practice",
+                    web_app=WebAppInfo(
+                        url=(
+                            "https://purefocusquiz.github.io/"
+                            "prepquizguru-web/"
+                        )
+                    )
+                )
+            ]
+        ])
+    )
+
+
+async def run_inactivity_reminder_delivery():
+    print("Starting inactivity reminder delivery...")
+
+    recovered_count = await recover_stuck_reminder_deliveries()
+
+    print(
+        f"Stuck reminder deliveries recovered: {recovered_count}"
+    )
+
+    total_sent = 0
+    total_failed = 0
+    total_skipped = 0
+
+    while True:
+        deliveries = await claim_inactivity_reminder_deliveries()
+
+        if not deliveries:
+            break
+
+        print(
+            f"Processing {len(deliveries)} inactivity reminders."
+        )
+
+        for delivery in deliveries:
+            if not isinstance(delivery, dict):
+                print("Skipping invalid reminder delivery record.")
+                total_skipped += 1
+                continue
+
+            delivery_key = delivery.get("delivery_key")
+            telegram_id = delivery.get("telegram_id")
+
+            if (
+                not isinstance(delivery_key, str)
+                or not delivery_key
+                or not isinstance(telegram_id, int)
+                or isinstance(telegram_id, bool)
+                or telegram_id <= 0
+            ):
+                print("Skipping reminder with invalid delivery details.")
+                total_skipped += 1
+                continue
+
+            # Recheck eligibility immediately before sending.
+            try:
+                authorization = (
+                    await authorize_inactivity_reminder_delivery(
+                        delivery_key,
+                        telegram_id
+                    )
+                )
+
+            except Exception as exc:
+                print(
+                    f"Reminder authorization failed for user "
+                    f"{telegram_id}: {type(exc).__name__}"
+                )
+
+                # Leave it in sending status.
+                # Stuck-delivery recovery will handle it later.
+                total_skipped += 1
+                await asyncio.sleep(0.05)
+                continue
+
+            if not authorization["authorized"]:
+                print(
+                    f"Reminder skipped for user {telegram_id}: "
+                    f"{authorization.get('reason', 'not authorized')}"
+                )
+
+                total_skipped += 1
+                await asyncio.sleep(0.05)
+                continue
+
+            # Send only after successful authorization.
+            try:
+                await send_inactivity_reminder(telegram_id)
+
+            except Exception as exc:
+                print(
+                    f"Reminder sending failed for user {telegram_id}: "
+                    f"{type(exc).__name__}"
+                )
+
+                try:
+                    await mark_reminder_delivery_failed(
+                        delivery_key,
+                        telegram_id,
+                        type(exc).__name__
+                    )
+
+                    total_failed += 1
+
+                except Exception as status_exc:
+                    print(
+                        f"Could not record failed reminder for user "
+                        f"{telegram_id}: {type(status_exc).__name__}"
+                    )
+
+                await asyncio.sleep(0.05)
+                continue
+
+            # Telegram accepted the message.
+            # If status reporting fails, leave it for stuck recovery.
+            try:
+                await mark_reminder_delivery_sent(
+                    delivery_key,
+                    telegram_id
+                )
+
+                total_sent += 1
+
+            except Exception as exc:
+                print(
+                    f"Could not record sent reminder for user "
+                    f"{telegram_id}: {type(exc).__name__}"
+                )
+
+            await asyncio.sleep(0.05)
+
+    print(
+        "Inactivity reminder delivery finished. "
+        f"Sent: {total_sent}, "
+        f"Failed: {total_failed}, "
+        f"Skipped: {total_skipped}"
+    )
+
+    return {
+        "status": "completed",
+        "sent": total_sent,
+        "failed": total_failed,
+        "skipped": total_skipped
+    }
+
+
+# --------------------------------------------------
 # NOTIFICATION SETTINGS
 # --------------------------------------------------
 
@@ -947,6 +1290,52 @@ async def trigger_daily_quiz_scheduler(request: Request):
             status_code=500,
             detail="Daily quiz delivery failed."
         )
+
+
+@api.post("/internal/scheduler/inactivity-reminders")
+async def trigger_inactivity_reminder_scheduler(
+    request: Request
+):
+    if not SCHEDULER_SECRET:
+        raise HTTPException(
+            status_code=503,
+            detail="Scheduler secret is not configured."
+        )
+
+    received_secret = request.headers.get(
+        "X-Scheduler-Secret",
+        ""
+    )
+
+    if not hmac.compare_digest(
+        received_secret,
+        SCHEDULER_SECRET
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Invalid scheduler authentication."
+        )
+
+    try:
+        result = await run_inactivity_reminder_delivery()
+
+        return {
+            "status": "ok",
+            "message": "Inactivity reminder delivery completed.",
+            "result": result
+        }
+
+    except Exception as exc:
+        print(
+            "Inactivity reminder scheduler failed:",
+            type(exc).__name__
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="Inactivity reminder delivery failed."
+        )
+
 
 @api.get("/")
 async def home():
