@@ -757,6 +757,7 @@ async def send_inactivity_reminder(telegram_id: int):
     )
 
 
+
 async def run_inactivity_reminder_delivery():
     print("Starting inactivity reminder delivery...")
 
@@ -768,7 +769,17 @@ async def run_inactivity_reminder_delivery():
 
     total_sent = 0
     total_failed = 0
+    total_uncertain = 0
     total_skipped = 0
+
+    # These exceptions represent explicit Telegram API rejections.
+    definite_telegram_failures = (
+        BadRequest,
+        Forbidden,
+        ChatMigrated,
+        InvalidToken,
+        RetryAfter,
+    )
 
     while True:
         deliveries = await claim_inactivity_reminder_deliveries()
@@ -816,7 +827,7 @@ async def run_inactivity_reminder_delivery():
                 )
 
                 # Leave it in sending status.
-                # Stuck-delivery recovery will handle it later.
+                # Recovery will mark it uncertain after 10 minutes.
                 total_skipped += 1
                 await asyncio.sleep(0.05)
                 continue
@@ -835,10 +846,10 @@ async def run_inactivity_reminder_delivery():
             try:
                 await send_inactivity_reminder(telegram_id)
 
-            except Exception as exc:
+            except definite_telegram_failures as exc:
                 print(
-                    f"Reminder sending failed for user {telegram_id}: "
-                    f"{type(exc).__name__}"
+                    f"Telegram explicitly rejected reminder for user "
+                    f"{telegram_id}: {type(exc).__name__}"
                 )
 
                 try:
@@ -856,11 +867,40 @@ async def run_inactivity_reminder_delivery():
                         f"{telegram_id}: {type(status_exc).__name__}"
                     )
 
+                    # Leave sending. Recovery will mark it uncertain.
+
+                await asyncio.sleep(0.05)
+                continue
+
+            except Exception as exc:
+                # Timeout, network failure, server error, or unknown
+                # exception: Telegram may already have accepted the message.
+                print(
+                    f"Reminder outcome uncertain for user "
+                    f"{telegram_id}: {type(exc).__name__}"
+                )
+
+                try:
+                    await mark_reminder_delivery_uncertain(
+                        delivery_key,
+                        telegram_id,
+                        type(exc).__name__
+                    )
+
+                    total_uncertain += 1
+
+                except Exception as status_exc:
+                    print(
+                        f"Could not record uncertain reminder for user "
+                        f"{telegram_id}: {type(status_exc).__name__}"
+                    )
+
+                    # Leave sending. Recovery will mark it uncertain.
+
                 await asyncio.sleep(0.05)
                 continue
 
             # Telegram accepted the message.
-            # If status reporting fails, leave it for stuck recovery.
             try:
                 await mark_reminder_delivery_sent(
                     delivery_key,
@@ -875,12 +915,15 @@ async def run_inactivity_reminder_delivery():
                     f"{telegram_id}: {type(exc).__name__}"
                 )
 
+                # Leave sending. Recovery will mark it uncertain.
+
             await asyncio.sleep(0.05)
 
     print(
         "Inactivity reminder delivery finished. "
         f"Sent: {total_sent}, "
         f"Failed: {total_failed}, "
+        f"Uncertain: {total_uncertain}, "
         f"Skipped: {total_skipped}"
     )
 
@@ -888,8 +931,10 @@ async def run_inactivity_reminder_delivery():
         "status": "completed",
         "sent": total_sent,
         "failed": total_failed,
+        "uncertain": total_uncertain,
         "skipped": total_skipped
     }
+
 
 
 # --------------------------------------------------
