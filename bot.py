@@ -820,6 +820,17 @@ async def run_inactivity_reminder_delivery():
                     )
                 )
 
+                if (
+                    not isinstance(authorization, dict)
+                    or not isinstance(
+                        authorization.get("authorized"),
+                        bool
+                    )
+                ):
+                    raise ValueError(
+                        "Invalid authorization response"
+                    )
+
             except Exception as exc:
                 print(
                     f"Reminder authorization failed for user "
@@ -828,6 +839,16 @@ async def run_inactivity_reminder_delivery():
 
                 # Leave it in sending status.
                 # Recovery will mark it uncertain after 10 minutes.
+                total_skipped += 1
+                await asyncio.sleep(0.05)
+                continue
+
+            if not authorization["authorized"]:
+                print(
+                    f"Reminder skipped for user {telegram_id}: "
+                    f"{authorization.get('reason', 'not authorized')}"
+                )
+
                 total_skipped += 1
                 await asyncio.sleep(0.05)
                 continue
