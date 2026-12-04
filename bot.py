@@ -853,16 +853,6 @@ async def run_inactivity_reminder_delivery():
                 await asyncio.sleep(0.05)
                 continue
 
-            if not authorization["authorized"]:
-                print(
-                    f"Reminder skipped for user {telegram_id}: "
-                    f"{authorization.get('reason', 'not authorized')}"
-                )
-
-                total_skipped += 1
-                await asyncio.sleep(0.05)
-                continue
-
             # Send only after successful authorization.
             try:
                 await send_inactivity_reminder(telegram_id)
