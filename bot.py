@@ -1218,6 +1218,336 @@ async def start(update: Update, context):
     )
 
 
+async def claim_campaign_deliveries():
+    if not ANALYTICS_INTERNAL_SECRET:
+        raise RuntimeError("Internal analytics secret is missing.")
+
+    async with httpx.AsyncClient(timeout=30) as client:
+        response = await client.post(
+            (
+                f"{ANALYTICS_API_URL.rstrip('/')}/internal/"
+                "campaigns/deliveries/claim"
+            ),
+            headers={
+                "X-Analytics-Secret": ANALYTICS_INTERNAL_SECRET
+            },
+            params={
+                "batch_size": 50
+            }
+        )
+
+        response.raise_for_status()
+        result = response.json()
+
+    if not isinstance(result, dict):
+        raise RuntimeError("Invalid campaign claim response.")
+
+    campaigns = result.get("campaigns")
+    finalize_campaigns = result.get("finalize_campaigns")
+    claimed_count = result.get("claimed_count")
+
+    if (
+        not isinstance(campaigns, list)
+        or not isinstance(finalize_campaigns, list)
+        or not isinstance(claimed_count, int)
+        or isinstance(claimed_count, bool)
+        or claimed_count < 0
+    ):
+        raise RuntimeError("Invalid campaign claim data.")
+
+    return campaigns, finalize_campaigns, claimed_count
+
+
+async def finalize_campaign(delivery_key: str):
+    if not ANALYTICS_INTERNAL_SECRET:
+        raise RuntimeError("Internal analytics secret is missing.")
+
+    async with httpx.AsyncClient(timeout=30) as client:
+        response = await client.post(
+            (
+                f"{ANALYTICS_API_URL.rstrip('/')}/internal/"
+                f"campaigns/{delivery_key}/finalize"
+            ),
+            headers={
+                "X-Analytics-Secret": ANALYTICS_INTERNAL_SECRET
+            }
+        )
+
+        response.raise_for_status()
+        result = response.json()
+
+    if not isinstance(result, dict):
+        raise RuntimeError("Invalid campaign finalization response.")
+
+    return result
+
+
+async def recover_stuck_campaign_deliveries():
+    if not ANALYTICS_INTERNAL_SECRET:
+        raise RuntimeError("Internal analytics secret is missing.")
+
+    total_recovered = 0
+
+    for notification_type in ("broadcast", "individual"):
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(
+                (
+                    f"{ANALYTICS_API_URL.rstrip('/')}/internal/"
+                    "notification-deliveries/recover"
+                ),
+                headers={
+                    "X-Analytics-Secret": ANALYTICS_INTERNAL_SECRET
+                },
+                params={
+                    "notification_type": notification_type
+                }
+            )
+
+            response.raise_for_status()
+            result = response.json()
+
+        if not isinstance(result, dict):
+            raise RuntimeError(
+                "Invalid campaign recovery response."
+            )
+
+        recovered_count = result.get("recovered_count", 0)
+
+        if (
+            not isinstance(recovered_count, int)
+            or isinstance(recovered_count, bool)
+            or recovered_count < 0
+        ):
+            raise RuntimeError(
+                "Invalid campaign recovery count."
+            )
+
+        total_recovered += recovered_count
+
+    print(
+        f"Recovered {total_recovered} stuck campaign deliveries."
+    )
+
+    return total_recovered
+
+
+async def run_campaign_delivery_worker():
+    if not bot_application:
+        raise RuntimeError("Telegram bot application is not ready.")
+
+    total_sent = 0
+    total_failed = 0
+    total_uncertain = 0
+    total_finalized = 0
+
+    definite_telegram_failures = (
+        BadRequest,
+        Forbidden,
+        ChatMigrated,
+        InvalidToken,
+        RetryAfter,
+    )
+
+    print("Starting admin campaign delivery worker...")
+
+    while True:
+        campaigns, finalize_campaigns, claimed_count = (
+            await claim_campaign_deliveries()
+        )
+
+        # Process claimed campaign messages.
+        for campaign in campaigns:
+
+            if not isinstance(campaign, dict):
+                print("Skipping invalid campaign record.")
+                continue
+
+            delivery_key = campaign.get("delivery_key")
+            message_text = campaign.get("message_text")
+            telegram_ids = campaign.get("telegram_ids")
+
+            if (
+                not isinstance(delivery_key, str)
+                or not delivery_key
+                or not isinstance(message_text, str)
+                or not message_text
+                or not isinstance(telegram_ids, list)
+            ):
+                print("Skipping campaign with invalid details.")
+                continue
+
+            for telegram_id in telegram_ids:
+
+                if (
+                    not isinstance(telegram_id, int)
+                    or isinstance(telegram_id, bool)
+                    or telegram_id <= 0
+                ):
+                    print("Skipping campaign recipient with invalid ID.")
+                    continue
+
+                try:
+                    await bot_application.bot.send_message(
+                        chat_id=telegram_id,
+                        text=message_text
+                    )
+
+                except definite_telegram_failures as exc:
+                    print(
+                        f"Telegram rejected campaign message for "
+                        f"{telegram_id}: {type(exc).__name__}"
+                    )
+
+                    try:
+                        await mark_reminder_delivery_failed(
+                            delivery_key,
+                            telegram_id,
+                            type(exc).__name__
+                        )
+                        total_failed += 1
+
+                    except Exception as status_exc:
+                        print(
+                            f"Could not record failed campaign delivery "
+                            f"for {telegram_id}: "
+                            f"{type(status_exc).__name__}"
+                        )
+
+                    await asyncio.sleep(0.05)
+                    continue
+
+                except Exception as exc:
+                    print(
+                        f"Campaign delivery outcome uncertain for "
+                        f"{telegram_id}: {type(exc).__name__}"
+                    )
+
+                    try:
+                        await mark_reminder_delivery_uncertain(
+                            delivery_key,
+                            telegram_id,
+                            type(exc).__name__
+                        )
+                        total_uncertain += 1
+
+                    except Exception as status_exc:
+                        print(
+                            f"Could not record uncertain campaign "
+                            f"delivery for {telegram_id}: "
+                            f"{type(status_exc).__name__}"
+                        )
+
+                    await asyncio.sleep(0.05)
+                    continue
+
+                # Telegram accepted the message.
+                try:
+                    await mark_reminder_delivery_sent(
+                        delivery_key,
+                        telegram_id
+                    )
+                    total_sent += 1
+
+                except Exception as exc:
+                    print(
+                        f"Could not record sent campaign delivery "
+                        f"for {telegram_id}: {type(exc).__name__}"
+                    )
+
+                    # Leave status as sending.
+                    # Recovery will mark it uncertain.
+
+                await asyncio.sleep(0.05)
+
+        # Finalize campaigns that have no pending or sending deliveries.
+        for campaign in finalize_campaigns:
+
+            if not isinstance(campaign, dict):
+                print("Skipping invalid campaign finalization record.")
+                continue
+
+            delivery_key = campaign.get("delivery_key")
+
+            if not isinstance(delivery_key, str) or not delivery_key:
+                print("Skipping campaign with invalid finalization key.")
+                continue
+
+            try:
+                result = await finalize_campaign(delivery_key)
+
+                print(
+                    f"Campaign {campaign.get('campaign_id')} "
+                    f"finalization result: {result.get('status')}"
+                )
+
+                if result.get("status") in (
+                    "completed",
+                    "partial",
+                    "failed",
+                    "cancelled",
+                ):
+                    total_finalized += 1
+
+            except Exception as exc:
+                print(
+                    f"Campaign finalization failed for "
+                    f"{delivery_key}: {type(exc).__name__}"
+                )
+
+        # No more pending deliveries to claim.
+        if claimed_count == 0:
+            break
+
+    print(
+        "Campaign delivery worker finished. "
+        f"Sent: {total_sent}, "
+        f"Failed: {total_failed}, "
+        f"Uncertain: {total_uncertain}, "
+        f"Finalized: {total_finalized}"
+    )
+
+    return {
+        "status": "completed",
+        "sent": total_sent,
+        "failed": total_failed,
+        "uncertain": total_uncertain,
+        "finalized": total_finalized,
+    }
+
+
+async def run_campaign_delivery_loop():
+    print("Admin campaign background loop started.")
+
+    last_recovery = 0
+
+    while True:
+        try:
+            # Recover interrupted sends periodically.
+            # Recovery marks stale sends uncertain, never retries them.
+            if asyncio.get_running_loop().time() - last_recovery >= 60:
+                recovered = await recover_stuck_campaign_deliveries()
+                last_recovery = asyncio.get_running_loop().time()
+
+                if recovered:
+                    print(
+                        f"Campaign recovery completed: {recovered}"
+                    )
+
+            await run_campaign_delivery_worker()
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as exc:
+            print(
+                "Campaign delivery loop error:",
+                type(exc).__name__
+            )
+
+        await asyncio.sleep(15)
+
+
+
 @asynccontextmanager
 async def lifespan(api: FastAPI):
     if not BOT_TOKEN:
@@ -1238,19 +1568,20 @@ async def lifespan(api: FastAPI):
         .pool_timeout(30)
         .build()
     )
+
     global bot_application
     bot_application = telegram_app
-    
+
     telegram_app.add_handler(CommandHandler("start", start))
     telegram_app.add_handler(CommandHandler("settings", settings))
-    
+
     telegram_app.add_handler(
         CallbackQueryHandler(
             handle_settings_callback,
             pattern=r"^settings\|"
         )
     )
-    
+
     telegram_app.add_handler(
         CallbackQueryHandler(
             handle_daily_quiz_answer,
@@ -1258,16 +1589,16 @@ async def lifespan(api: FastAPI):
         )
     )
 
-    # Initialize Telegram application
+    # Initialize Telegram application.
     await telegram_app.initialize()
 
-    # Set the Telegram command menu
+    # Set Telegram command menu.
     await telegram_app.bot.set_my_commands([
         ("start", "Open PrepQuizGuru"),
         ("settings", "Manage notification settings"),
     ])
 
-    # Start Telegram application
+    # Start Telegram application.
     await telegram_app.start()
 
     webhook_url = (
@@ -1284,14 +1615,32 @@ async def lifespan(api: FastAPI):
 
     print("PrepQuizGuruBot webhook is active.")
 
+    # Start the admin campaign background worker.
+    campaign_worker_task = asyncio.create_task(
+        run_campaign_delivery_loop()
+    )
+
+    print("Admin campaign worker scheduled.")
+
     try:
         yield
+
     finally:
+        # Stop campaign worker before shutting down Telegram.
+        campaign_worker_task.cancel()
+
+        try:
+            await campaign_worker_task
+        except asyncio.CancelledError:
+            print("Admin campaign worker stopped.")
+
         await telegram_app.stop()
         await telegram_app.shutdown()
 
+        bot_application = None
 
-api = FastAPI(lifespan=lifespan)
+        print("PrepQuizGuruBot shutdown completed.")
+
 
 # --------------------------------------------------
 # SECURE EXTERNAL DAILY QUIZ SCHEDULER
